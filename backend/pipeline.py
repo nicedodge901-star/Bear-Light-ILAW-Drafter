@@ -6,17 +6,18 @@ Rules are enforced in CODE, not only in prompts:
   * a blank teacher answer stays blank: the AI is never asked to fill it
   * the AI may not add numbers; the grammar pass may not add or drop content
 `call(task, system, user) -> dict` is injected (main.py supplies it), so this file runs in tests with no API keys."""
-import json, re
+import copy, json, re
 
-from prompts import EXTRACT_PROMPT, ORGANIZE_PROMPT, GRAMMAR_PROMPT, REVIEW_ILAW_PROMPT
+from prompts import EXTRACT_PROMPT, ORGANIZE_PROMPT, GRAMMAR_PROMPT, REVIEW_ILAW_PROMPT, GENERATE_PROMPT, REGENERATE_PROMPT
 
 ORGANIZABLE = ["preLesson", "learningResources", "integration", "formative", "extendedLearning"]
 TEACHER_ONLY = ["learnerContext", "reflections"]
-HEADER = ["lessonTitle", "learningArea", "teacherName", "gradeSection", "noOfSessions", "schoolName", "division", "region", "teachingDates"]  # the last four are optional letterhead/header text (logos never reach the server except at DOCX export)
+HEADER = ["lessonTitle", "learningArea", "teacherName", "gradeSection", "noOfSessions"]
 LOCKED = ("competencies", "standards", "objectives")
 PLACEHOLDER = re.compile(r"^\s*(string|tbd|todo|lorem ipsum.*|\[.*\]|\.\.\.)\s*$", re.I)  # "N/A" is a legitimate answer, so it is NOT here
 NUM = re.compile(r"\d+(?:[.,]\d+)?")
 MODULE_CHARS = 60000  # how much module text the extractor sees
+NEEDS_INPUT = "[Isulat ang "  # visible placeholder for a competency/objective nobody typed and no module supplied: never invented by the AI
 NOTE = "Istruktura at integridad lang ang sinusuri. Hindi nito pinapatunayan ang kalidad ng nilalaman o ang opisyal na pag-apruba ng DepEd."
 
 
@@ -60,7 +61,7 @@ def extract_intentions(module_text: str, call) -> dict:
     if len(text) < 200: raise ValueError("Masyadong maikli o hindi mabasa ang module. Subukan ang ibang file.")
     parsed = call("logic", EXTRACT_PROMPT, 'MODULE TEXT:\n"""\n' + text[:MODULE_CHARS] + '\n"""')
     hay, out, dropped = norm(text), {}, 0
-    for key in ("topic", "competencies", "standards", "objectives", "references"):
+    for key in ("topic", "competencies", "standards", "objectives", "references", "content"):
         keep, seen = [], set()
         for q in _clean_list(parsed.get(key))[:12]:
             n = norm(q)
@@ -179,8 +180,10 @@ def check_draft(draft: dict, conf: dict, module_text: str = "") -> dict:
         leaf, days = g("intentions", k), conf.get(k + "_days")
         saved = leaf.get("days") if days is not None else txt("intentions", k)
         expected = ["\n".join(d) for d in days] if days is not None else "\n".join(conf[k])
-        if saved != expected or leaf.get("source") == "ai-organized":
+        if saved != expected or leaf.get("source") in ("ai-organized", "ai-drafted"):
             flag("fail", f"intentions.{k}", "Nabago ang naka-lock na field. Dapat kapareho ito ng kinumpirma mula sa module.")
+        if any(x.startswith(NEEDS_INPUT) for x in conf[k]): flag("fail", f"intentions.{k}", "Placeholder pa lang ito. Isulat ang opisyal na laman mula sa MATATAG curriculum guide (o mag-upload ng module).")
+        elif leaf.get("source") == "unverified": flag("warn", f"intentions.{k}", "Hindi na-verify sa module: ikaw ang nagsulat nito. Ikumpara sa opisyal na curriculum guide.")
         for item in conf[k] if hay else []:
             if norm(item) not in hay: flag("warn", f"intentions.{k}", f"Hindi makita nang eksakto sa module (na-edit ba?): \"{item[:60]}\"")
         if days is not None and k != "standards":
@@ -204,7 +207,20 @@ def check_draft(draft: dict, conf: dict, module_text: str = "") -> dict:
         if not txt(s, k): flag("warn", f"{s}.{k}", f"Walang laman: {label}.")
 
     fails, warns = sum(f["level"] == "fail" for f in flags), sum(f["level"] == "warn" for f in flags)
-    return {"status": "fail" if fails else ("review" if warns else "pass"), "fail": fails, "warn": warns, "flags": flags, "note": NOTE}
+    open_flags = count_open_flags(draft)  # AI-declared or detected claims the teacher has not yet accepted, edited or removed
+    return {"status": "fail" if fails else ("review" if warns or open_flags else "pass"), "fail": fails, "warn": warns, "openFlags": open_flags, "flags": flags, "note": NOTE}
+
+
+def iter_leaves(draft: dict):
+    for sec in draft.values():
+        if not isinstance(sec, dict): continue
+        for v in sec.values():
+            for leaf in (v if isinstance(v, list) else [v]):
+                if isinstance(leaf, dict) and "text" in leaf: yield leaf
+
+
+def count_open_flags(draft: dict) -> int:
+    return sum(1 for leaf in iter_leaves(draft) for f in leaf.get("flags") or [] if isinstance(f, dict) and f.get("status") == "open")
 
 
 # ---------- optional: advisory AI review (quotes are verified against the draft) ----------
@@ -231,3 +247,264 @@ def review_draft(draft: dict, call) -> dict:
                       "quote": quote, "quote_verified": verified, "message": str(f.get("message") or "")[:300]})
     fails = sum(f["level"] == "fail" for f in flags)
     return {"verdict": "problems" if fails else ("review" if flags else "ok"), "fail": fails, "warn": len(flags) - fails, "flags": flags}
+
+
+# ---------- generate (AI-drafted sections, flags verified by code) ----------
+PROMPT_VERSION = "gen-1"
+FLAG_KINDS = ("assumption", "unverified-fact", "resource", "class-context", "not-in-module")
+GEN_FIELDS = ["preLesson", "learningResources", "integration", "formative", "extendedLearning"]
+MAX_FLAGS_PER_LEAF = 4
+MAX_SESSIONS = 10
+
+
+class DraftFailed(Exception):
+    """The model could not give a usable draft (after the one allowed retry). The teacher's inputs are untouched."""
+
+
+_FLAG = {"type": "object", "properties": {"quote": {"type": "string"}, "kind": {"type": "string", "enum": list(FLAG_KINDS)}, "note": {"type": "string"}}, "required": ["quote", "kind", "note"]}
+_GROUND = {"type": "object", "properties": {"quote": {"type": "string"}, "module_quote": {"type": "string"}}, "required": ["quote", "module_quote"]}
+_LEAF = {"type": "object", "properties": {"text": {"type": "string"}, "flags": {"type": "array", "items": _FLAG}, "grounded": {"type": "array", "items": _GROUND}}, "required": ["text", "flags", "grounded"]}
+GENERATE_SCHEMA = {"type": "object", "properties": {"fields": {"type": "object", "properties": {**{k: _LEAF for k in GEN_FIELDS}, "flow": {"type": "array", "items": _LEAF}},
+                                                          "required": GEN_FIELDS + ["flow"]}}, "required": ["fields"]}
+
+
+def _unpending(v):
+    """Drop NEEDS_INPUT placeholders (flat list or per-day lists) before anything is shown to the model."""
+    if v and isinstance(v[0], list): return [[x for x in d if not x.startswith(NEEDS_INPUT)] for d in v]
+    return [x for x in v if not x.startswith(NEEDS_INPUT)]
+
+
+def make_digest(d) -> dict:
+    """The module, reduced to the verified verbatim quotes from extract_intentions. This is all the generator ever sees of the module."""
+    d = d if isinstance(d, dict) else {}
+    return {k: _clean_list(d.get(k))[:12] for k in ("topic", "competencies", "standards", "objectives", "references", "content")}
+
+
+def digest_text(digest: dict | None) -> str:
+    return "\n".join(x for v in (digest or {}).values() for x in v)
+
+
+def _sessions(raw: str) -> int:
+    m = NUM.search(str(raw or ""))
+    n = int(float(m.group().replace(",", "."))) if m else 0
+    if not 1 <= n <= MAX_SESSIONS: raise ValueError(f"Ilagay ang No. of Sessions (1 hanggang {MAX_SESSIONS}).")
+    return n
+
+
+def _raw_leaf(v, name: str) -> dict:
+    if not isinstance(v, dict) or not isinstance(v.get("text"), str) or not v["text"].strip() or PLACEHOLDER.match(v["text"]): raise ValueError(f"{name}: walang laman o placeholder")
+    return {"text": v["text"].strip(), "flags": [f for f in (v.get("flags") or []) if isinstance(f, dict)], "grounded": [g for g in (v.get("grounded") or []) if isinstance(g, dict)]}
+
+
+def _parse_generated(parsed: dict, n: int, write: list, write_sessions: list) -> dict:
+    f = parsed.get("fields")
+    if not isinstance(f, dict): raise ValueError("fields missing")
+    out = {k: _raw_leaf(f.get(k), k) for k in write}
+    fl = f.get("flow")
+    if not isinstance(fl, list) or len(fl) != n: raise ValueError(f"flow must have exactly {n} items")  # never silently trim or pad the sessions
+    out["flow"] = {i: _raw_leaf(fl[i], f"flow.{i}") for i in write_sessions}
+    return out
+
+
+def merge_flags(text: str, flags: list) -> tuple[list, int]:
+    """Sort by position, merge touching quotes into one, cap per section. Returns (flags, number dropped by the cap)."""
+    spans = sorted(((text.find(f["quote"]), f) for f in flags), key=lambda x: x[0])
+    merged = []
+    for start, f in spans:
+        end = start + len(f["quote"])
+        if merged and start - merged[-1]["_end"] <= 1:
+            m = merged[-1]; m["_end"] = max(m["_end"], end); m["quote"] = text[m["_start"]:m["_end"]]
+        else: merged.append({**f, "_start": start, "_end": end})
+    kept = merged[:MAX_FLAGS_PER_LEAF]
+    return [{k: v for k, v in f.items() if not k.startswith("_")} for f in kept], len(merged) - len(kept)
+
+
+def verify_flags(text: str, flags: list, grounded: list, hay: str) -> list:
+    """Code decides what survives. A flag whose quote is not in the text is dropped. A claim the model says came from the module,
+    but whose module quote cannot be found in the module, is downgraded to a not-in-module flag."""
+    out, seen = [], set()
+
+    def add(quote, kind, note):
+        if quote and quote in text and quote not in seen:
+            seen.add(quote); out.append({"quote": quote, "kind": kind if kind in FLAG_KINDS else "assumption", "note": str(note or "").strip()[:200], "origin": "model", "status": "open"})
+    for f in flags: add(str(f.get("quote") or ""), f.get("kind"), f.get("note"))
+    for g in grounded if hay else []:
+        mq = str(g.get("module_quote") or "").strip()
+        if not (mq and norm(mq) in hay): add(str(g.get("quote") or ""), "not-in-module", "Sinabing galing sa module pero hindi makita ang sipi doon.")
+    return out
+
+
+def generate_draft(ctx: dict, call) -> dict:
+    """ONE model request (plus at most one retry on a malformed reply) writes every section that the teacher did not fill.
+    Works with a module digest or without one (the teacher then typed the competency/objectives: marked 'unverified')."""
+    from datetime import datetime, timezone
+    from itertools import count
+    header_in = ctx.get("header") if isinstance(ctx.get("header"), dict) else {}
+    hv = lambda k: str(header_in.get(k) or "").strip()
+    mode = "daily" if ctx.get("mode") == "daily" else "weekly"
+    digest = make_digest(ctx["moduleDigest"]) if isinstance(ctx.get("moduleDigest"), dict) else None
+    digest = digest if digest and any(digest.values()) else None
+    module_hay = norm(digest_text(digest))
+    conf = make_conf(ctx.get("confirmed") or {}, mode)
+    if not conf["competencies"] or not conf["objectives"]:
+        raise ValueError("Kumpirmahin muna ang Learning Competency at Learning Objectives." if digest else "Isulat muna ang Learning Competency at Learning Objectives.")
+    topic = str(ctx.get("topic") or "").strip() or hv("lessonTitle") or ((digest or {}).get("topic") or [""])[0]
+    if not digest and not topic: raise ValueError("Ilagay ang paksa ng aralin.")
+    n = _sessions(hv("noOfSessions"))
+
+    answers = ctx.get("answers") if isinstance(ctx.get("answers"), dict) else {}
+    own = lambda k: str(answers.get(k) or "").strip()
+    teacher = {k: own(k) for k in GEN_FIELDS if own(k)}
+    raw_flow = answers.get("flow") if isinstance(answers.get("flow"), list) else []
+    flow_t = ([str(x or "").strip() for x in raw_flow][:n] + [""] * n)[:n]
+    write, write_sessions = [k for k in GEN_FIELDS if k not in teacher], [i for i in range(n) if not flow_t[i]]
+    if not write and not write_sessions: raise ValueError("Napunan mo na ang lahat ng bahagi. Walang ipapasulat sa AI.")
+
+    payload = {"header": {k: hv(k) for k in ("lessonTitle", "learningArea", "gradeSection")}, "sessions": n, "write": write, "write_sessions": [i + 1 for i in write_sessions],
+               "locked": {k: _unpending(conf[k + "_days"] if conf[k + "_days"] is not None else conf[k]) for k in LOCKED}, "module": digest, "topic": topic,
+               "teacher_notes": str(ctx.get("notes") or "").strip()[:5000], "class_context": own("learnerContext"),
+               "teacher_filled": {**teacher, **{f"flow.{i + 1}": t for i, t in enumerate(flow_t) if t}}}
+    user = json.dumps(payload, ensure_ascii=False)
+
+    requests = 0
+
+    def once():
+        nonlocal requests
+        requests += 1
+        return _parse_generated(call("generate", GENERATE_PROMPT, user, schema=GENERATE_SCHEMA), n, write, write_sessions)
+    try: got = once()
+    except ValueError: got = None
+    if got is None:  # one retry for a malformed reply, never more
+        try: got = once()
+        except ValueError as e: raise DraftFailed("Hindi tama ang format ng sagot ng AI (dalawang beses). Nanatili ang lahat ng input mo; subukan muli.") from e
+
+    now, ids = datetime.now(timezone.utc).isoformat(timespec="seconds"), count(1)
+
+    def ai_leaf(raw):
+        text = raw["text"]
+        flags, capped = merge_flags(text, verify_flags(text, raw["flags"], raw["grounded"], module_hay))
+        for f in flags: f["id"] = f"f{next(ids)}"
+        leaf = {"text": text, "source": "ai-drafted", "locked": False, "flags": flags, "versions": [{"text": text, "source": "ai-drafted", "ts": now}]}
+        if capped: leaf["flagsCapped"] = capped
+        return leaf
+    teacher_leaf = lambda t: {"text": t, "source": "teacher", "locked": False, "flags": [], "versions": []}
+    field_leaf = lambda k: teacher_leaf(teacher[k]) if k in teacher else ai_leaf(got[k])
+
+    def locked_leaf(k):
+        src = ("extracted" if all(norm(x) in module_hay for x in conf[k]) else "teacher-edited") if digest else "unverified"
+        if conf[k + "_days"] is not None: return {"text": "", "days": ["\n".join(d) for d in conf[k + "_days"]], "source": src}
+        return {"text": "\n".join(conf[k]), "source": src}
+
+    refs_own = hv("references")
+    draft = {
+        "mode": mode,
+        "header": {**{k: {"text": hv(k), "source": "teacher"} for k in HEADER},
+                   "references": {"text": refs_own or "\n".join(conf["references"] or (digest or {}).get("references", [])), "source": "teacher" if refs_own or not digest else "extracted"}},
+        "intentions": {**{k: locked_leaf(k) for k in LOCKED}, "learnerContext": teacher_leaf(own("learnerContext"))},
+        "experience": {"preLesson": field_leaf("preLesson"), "flow": [teacher_leaf(flow_t[i]) if flow_t[i] else ai_leaf(got["flow"][i]) for i in range(n)],
+                       "learningResources": field_leaf("learningResources"), "integration": field_leaf("integration")},
+        "assessment": {"formative": field_leaf("formative")},
+        "waysForward": {"extendedLearning": field_leaf("extendedLearning"), "reflections": teacher_leaf(own("reflections"))},
+        "meta": {"hasModule": bool(digest), "promptVersion": PROMPT_VERSION, "generatedAt": now},
+    }
+    return {"draft": draft, "notes": [], "check": check_draft(draft, conf, digest_text(digest)), "usage": {"requests": requests}}
+
+
+# ---------- re-check without the original request (after the teacher edits) ----------
+def conf_from_draft(draft: dict) -> dict:
+    """Rebuild the confirmed items from the draft's own locked fields, so a re-check after edits needs no saved request."""
+    intent, daily = draft.get("intentions") or {}, draft.get("mode") == "daily"
+    c = {"references": str(((draft.get("header") or {}).get("references") or {}).get("text") or "").split("\n")}
+    for k in LOCKED:
+        leaf = intent.get(k) or {}
+        c[k] = [str(d or "").split("\n") for d in (leaf.get("days") or [])] if daily else str(leaf.get("text") or "").split("\n")
+    return make_conf(c, "daily" if daily else "weekly")
+
+
+def recheck(draft: dict, digest: dict | None = None) -> dict:
+    """Deterministic check of a saved/edited draft. No model request."""
+    d, conf = copy.deepcopy(draft), conf_from_draft(draft)
+    for k in LOCKED:  # compare content, not blank lines
+        leaf = d.setdefault("intentions", {}).setdefault(k, {})
+        if conf[k + "_days"] is not None: leaf["days"] = ["\n".join(x) for x in conf[k + "_days"]]
+        else: leaf["text"] = "\n".join(conf[k])
+    dg = make_digest(digest) if isinstance(digest, dict) else None
+    return check_draft(d, conf, digest_text(dg) if dg and any(dg.values()) else "")
+
+
+# ---------- regenerate: ONE request rewrites the chosen sections (optionally following a teacher suggestion) ----------
+REGEN_PATH = re.compile(r"^(experience\.(preLesson|learningResources|integration)|assessment\.formative|waysForward\.extendedLearning|experience\.flow\.\d+)$")
+_REGEN_ITEM = {"type": "object", "properties": {"path": {"type": "string"}, "text": {"type": "string"}, "flags": {"type": "array", "items": _FLAG}, "grounded": {"type": "array", "items": _GROUND}},
+               "required": ["path", "text", "flags", "grounded"]}
+REGEN_SCHEMA = {"type": "object", "properties": {"items": {"type": "array", "items": _REGEN_ITEM}}, "required": ["items"]}
+MAX_VERSIONS = 6
+
+
+def _leaf_at(draft: dict, path: str):
+    sec, key, *rest = path.split(".")
+    node = (draft.get(sec) or {}).get(key)
+    if rest:
+        i, lst = int(rest[0]), (node if isinstance(node, list) else [])
+        return lst[i] if 0 <= i < len(lst) and isinstance(lst[i], dict) else None
+    return node if isinstance(node, dict) else None
+
+
+def regenerate_sections(ctx: dict, call) -> dict:
+    """ONE model request (plus at most one retry on a malformed reply) rewrites the chosen sections.
+    Locked sections are skipped. Header, the locked intentions, Learner Context and Reflections can never be targeted.
+    Returns {draft, changed, skipped, check, usage}; the previous text of every changed section is kept in leaf.versions."""
+    from datetime import datetime, timezone
+    draft = copy.deepcopy(ctx.get("draft")) if isinstance(ctx.get("draft"), dict) else {}
+    if not (draft.get("experience") or {}).get("flow"): raise ValueError("Walang draft na ire-regenerate.")
+    suggestion = str(ctx.get("suggestion") or "").strip()[:1500]
+    wanted = list(dict.fromkeys(str(p) for p in (ctx.get("targets") or [])))
+    if not wanted: raise ValueError("Pumili muna ng bahaging ire-regenerate.")
+    bad = [p for p in wanted if not REGEN_PATH.match(p) or _leaf_at(draft, p) is None]
+    if bad: raise ValueError("Hindi puwedeng i-regenerate: " + ", ".join(bad))
+    skipped = [p for p in wanted if _leaf_at(draft, p).get("locked")]
+    targets = [p for p in wanted if p not in skipped]
+    if not targets: raise ValueError("Naka-lock ang lahat ng napili. I-unlock muna ang gusto mong ipa-regenerate.")
+
+    dg = make_digest(ctx["moduleDigest"]) if isinstance(ctx.get("moduleDigest"), dict) else None
+    dg = dg if dg and any(dg.values()) else None
+    module_hay, conf = norm(digest_text(dg)), conf_from_draft(draft)
+    txt = lambda p: str((_leaf_at(draft, p) or {}).get("text") or "")
+    hdr = lambda k: str(((draft.get("header") or {}).get(k) or {}).get("text") or "").strip()
+    topic = str(ctx.get("topic") or "").strip() or hdr("lessonTitle")
+    all_paths = ["experience.preLesson", *[f"experience.flow.{i}" for i in range(len(draft["experience"]["flow"]))], "experience.learningResources", "experience.integration",
+                 "assessment.formative", "waysForward.extendedLearning"]
+    payload = {"header": {k: hdr(k) for k in ("lessonTitle", "learningArea", "gradeSection")}, "sessions": len(draft["experience"]["flow"]),
+               "targets": [{"path": p, "current_text": txt(p), **({"teacher_suggestion": suggestion} if suggestion else {})} for p in targets],
+               "locked": {k: _unpending(conf[k + "_days"] if conf[k + "_days"] is not None else conf[k]) for k in LOCKED}, "module": dg, "topic": topic,
+               "class_context": str(((draft.get("intentions") or {}).get("learnerContext") or {}).get("text") or "").strip(),
+               "teacher_notes": str(ctx.get("notes") or "").strip()[:5000],
+               "neighbors": {p: txt(p)[:240] for p in all_paths if p not in targets and txt(p).strip()}}
+    user, requests = json.dumps(payload, ensure_ascii=False), 0
+
+    def once():
+        nonlocal requests
+        requests += 1
+        items = call("regenerate", REGENERATE_PROMPT, user, schema=REGEN_SCHEMA).get("items")
+        if not isinstance(items, list): raise ValueError("items missing")
+        got = {str(it.get("path")): _raw_leaf(it, str(it.get("path"))) for it in items if isinstance(it, dict)}
+        if set(got) != set(targets) or len(items) != len(targets): raise ValueError("paths do not match the targets")
+        return got
+    try: got = once()
+    except ValueError: got = None
+    if got is None:  # one retry for a malformed reply, never more
+        try: got = once()
+        except ValueError as e: raise DraftFailed("Hindi tama ang format ng sagot ng AI (dalawang beses). Walang nabago sa draft mo; subukan muli.") from e
+
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    top = max([int(m.group(1)) for leaf in iter_leaves(draft) for f in leaf.get("flags") or [] for m in [re.fullmatch(r"f(\d+)", str(f.get("id") or ""))] if m] or [0])
+    for p in targets:
+        leaf, raw = _leaf_at(draft, p), got[p]
+        hist = list(leaf.get("versions") or [])
+        if str(leaf.get("text") or "").strip() and (not hist or hist[-1].get("text") != leaf.get("text")):  # keep whatever was there, including the teacher's own edits
+            hist.append({"text": leaf.get("text"), "source": leaf.get("source") or "teacher", "ts": now, "flags": copy.deepcopy(leaf.get("flags") or [])})
+        flags, capped = merge_flags(raw["text"], verify_flags(raw["text"], raw["flags"], raw["grounded"], module_hay))
+        for f in flags: top += 1; f["id"] = f"f{top}"
+        leaf.update({"text": raw["text"], "source": "ai-drafted", "flags": flags, "versions": (hist + [{"text": raw["text"], "source": "ai-drafted", "ts": now, "flags": copy.deepcopy(flags)}])[-MAX_VERSIONS:]})
+        leaf.pop("flagsCapped", None)
+        if capped: leaf["flagsCapped"] = capped
+    return {"draft": draft, "changed": targets, "skipped": skipped, "check": recheck(draft, ctx.get("moduleDigest")), "usage": {"requests": requests}}

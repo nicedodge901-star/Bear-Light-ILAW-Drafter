@@ -1,154 +1,314 @@
 <!DOCTYPE html>
-<html lang="fil">
+<html lang="en">
 <head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#543428">
-  <title>Bear-Light — ILAW Drafting Assistant</title>
-  <meta name="description" content="Drafting assistant para sa ILAW Lesson Plan. Ang guro ang sumusulat; inaayos lang ng AI ang pagkakasunod at balarila.">
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='32' cy='32' r='32' fill='%23684231'/%3E%3Ctext x='32' y='43' font-size='34' font-family='sans-serif' font-weight='700' text-anchor='middle' fill='%23fbf4ea'%3EB%3C/text%3E%3C/svg%3E">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Quicksand:wght@500;600;700&family=Open+Sans:wght@400;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="css/styles.css">
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BlueDraft × Bear-Light — ILAW Drafting &amp; Document Studio</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,600;1,8..60,400&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="css/styles.css?v=20261212a" />
 </head>
 <body>
-  <div class="doodles" aria-hidden="true"></div>
+  <!-- Sticky Top Bar -->
+  <header class="topbar no-print">
+    <div class="topbar-inner">
+      <div class="brand-group">
+        <a href="#top" class="brand-logo">
+          <span class="brand-badge">B</span>
+          <span>BlueDraft</span>
+          <span class="brand-divider">×</span>
+          <span class="brand-sub">Bear-Light ILAW</span>
+        </a>
+      </div>
 
-  <header class="hero">
-    <div class="hero-inner">
-      <p class="eyebrow">Bear-Light</p>
-      <h1>ILAW Drafting Assistant</h1>
-      <p class="hero-sub">Ang guro ang may-ari ng nilalaman. Kinukuha lang ng tool ang competency at objectives mula sa module mo, at inaayos ang mga sagot mo.</p>
-      <div id="provider-status" class="provider-status" role="status" aria-label="Estado ng AI providers"></div>
+      <nav class="nav-links" aria-label="Workspace navigation">
+        <button type="button" class="nav-link" data-nav="input">Lesson &amp; Module</button>
+        <button type="button" class="nav-link" data-nav="template">ILAW Template</button>
+        <button type="button" class="nav-link" data-nav="edit">Edit Mode</button>
+        <button type="button" class="nav-link" data-nav="copy">Copy Window</button>
+      </nav>
+
+      <div class="topbar-actions">
+        <div id="provider-status" class="provider-status" role="status" aria-label="AI provider status"></div>
+        <button type="button" id="new-draft-btn" class="btn btn-secondary btn-sm">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
+          New Draft
+        </button>
+      </div>
     </div>
   </header>
 
-  <main>
-    <!-- 1. HEADER -->
-    <section class="card" id="card-header" aria-labelledby="h-header">
-      <div class="card-head"><span class="badge">1</span><h2 id="h-header">Header ng dokumento</h2></div>
+  <!-- Main Workspace -->
+  <main id="top" class="workspace">
+    <div class="workspace-grid">
+      <!-- Left Column: Input, Optional Module Upload, and Teacher Overrides -->
+      <section class="panel panel-left no-print" aria-label="Topic, details, and optional module upload">
+        <form id="draft-form" novalidate>
+          <div class="panel-section">
+            <div class="panel-header">
+              <h1>Generate ILAW Lesson Draft</h1>
+              <p class="subtitle">
+                Enter your lesson topic and details, or optionally upload a module to ground the output in verified curriculum quotes.
+              </p>
+            </div>
 
-      <h3 class="sub-head">Letterhead (opsyonal)</h3>
-      <div class="grid">
-        <div class="logo-cell" data-side="left">
-          <span>Kaliwang logo</span>
-          <div class="logo-row">
-            <div class="logo-thumb"><img alt="Kaliwang logo" hidden><small>Walang logo</small></div>
-            <label class="btn soft file-btn">Pumili ng larawan<input type="file" class="sr-only" accept="image/png,image/jpeg,image/webp"></label>
-            <button type="button" class="btn ghost logo-remove" hidden>Alisin</button>
+            <!-- Topic / Lesson Prompt -->
+            <div class="field-group">
+              <div class="label-row">
+                <label for="topicInput" class="field-label">Topic / Lesson Focus</label>
+                <span class="badge-pill" id="modeBadge">Weekly ILAW</span>
+              </div>
+              <textarea
+                id="topicInput"
+                rows="3"
+                placeholder="e.g., Paikot na Daloy ng Ekonomiya — understanding household and business sectors in Grade 9 Economics..."
+              ></textarea>
+              <div class="sample-row">
+                <span class="sample-prefix">Try:</span>
+                <button type="button" class="sample-link" data-sample="Paikot na Daloy ng Ekonomiya (Grade 9 Araling Panlipunan)">Paikot na Daloy...</button>
+                <span aria-hidden="true">·</span>
+                <button type="button" class="sample-link" data-sample="Photosynthesis and Cellular Respiration in Plants (Grade 8 Science)">Photosynthesis &amp; Respiration...</button>
+                <span aria-hidden="true">·</span>
+                <button type="button" class="sample-link" data-sample="Solving Quadratic Equations by Factoring (Grade 9 Mathematics)">Quadratic Equations...</button>
+              </div>
+            </div>
+
+            <!-- Format & Sessions -->
+            <div class="two-col">
+              <div class="field-group">
+                <span class="field-label">ILAW Format</span>
+                <div class="segmented" role="group" aria-label="ILAW Format">
+                  <button type="button" class="seg-btn active" data-mode="weekly">Weekly</button>
+                  <button type="button" class="seg-btn" data-mode="daily">Daily (D1–D5)</button>
+                </div>
+              </div>
+
+              <div class="field-group">
+                <span class="field-label">Sessions</span>
+                <div class="segmented" role="group" aria-label="Number of Sessions">
+                  <button type="button" class="seg-btn" data-sessions="1">1</button>
+                  <button type="button" class="seg-btn active" data-sessions="2">2</button>
+                  <button type="button" class="seg-btn" data-sessions="3">3</button>
+                  <button type="button" class="seg-btn" data-sessions="4">4</button>
+                  <button type="button" class="seg-btn" data-sessions="5">5</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Competency / objectives typed by the teacher (hidden once a module supplies verified quotes). The AI never writes these. -->
+            <details class="accordion" id="manual-intent">
+              <summary>Learning Competency &amp; Objectives (type them, or upload a module)</summary>
+              <div class="accordion-body">
+                <p class="field-hint">Kopyahin mula sa MATATAG curriculum guide. Hindi ito isusulat o ime-make up ng AI. Kapag blangko at walang module, mag-iiwan ng <strong>[Isulat ang ...]</strong> na placeholder na kailangan mong palitan bago i-export.</p>
+                <label class="mini-field"><span>Learning Competency</span><textarea id="compEntry" rows="2" placeholder="Isang competency bawat linya"></textarea></label>
+                <label class="mini-field"><span>Curriculum Standards (optional)</span><textarea id="stdEntry" rows="2" placeholder="Content / Performance Standard"></textarea></label>
+                <label class="mini-field"><span>Learning Objectives</span><textarea id="objEntry" rows="2" placeholder="Isang objective bawat linya"></textarea></label>
+              </div>
+            </details>
+
+            <!-- ILAW Header Metadata (Collapsible / Clean Grid) -->
+            <details class="accordion" open>
+              <summary>Header Details (ILAW Template Metadata)</summary>
+              <div class="accordion-body">
+                <div class="two-col">
+                  <label class="mini-field">
+                    <span>Lesson Title</span>
+                    <input type="text" id="lessonTitle" placeholder="Auto-filled from topic if blank" />
+                  </label>
+                  <label class="mini-field">
+                    <span>Learning Area/s</span>
+                    <input type="text" id="learningArea" placeholder="e.g., Science 8 / AP 9" />
+                  </label>
+                  <label class="mini-field">
+                    <span>Name of Teacher/s</span>
+                    <input type="text" id="teacherName" placeholder="e.g., Juan Dela Cruz" />
+                  </label>
+                  <label class="mini-field">
+                    <span>Grade Level &amp; Section</span>
+                    <input type="text" id="gradeSection" placeholder="e.g., Grade 9 - Rizal" />
+                  </label>
+                </div>
+              </div>
+            </details>
+          </div>
+
+          <div class="divider"></div>
+
+          <!-- Optional Module Upload Section -->
+          <div class="panel-section">
+            <div class="label-row">
+              <span class="field-label">Module / Reference Material (Optional)</span>
+              <button type="button" id="toggle-paste-btn" class="text-link">Or paste module text</button>
+            </div>
+
+            <!-- Dropzone -->
+            <div id="dropzone" class="dropzone">
+              <input type="file" id="moduleFile" accept=".pdf,.docx,.pptx,.txt,.md,.csv" class="sr-only" />
+              <svg class="upload-icon" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" x2="12" y1="3" y2="15"/></svg>
+              <p class="drop-title">
+                Drop a module here, or <button type="button" id="browse-btn" class="text-link bold">browse files</button>
+              </p>
+              <p class="drop-hint">Supports .pdf, .docx, .pptx, .txt, and .md (max 20MB). Leave empty for simple generation.</p>
+            </div>
+
+            <!-- Paste Module Box (Hidden by default) -->
+            <div id="paste-box" class="paste-box" hidden>
+              <textarea id="pasteModuleText" rows="4" placeholder="Paste module text, curriculum guide competencies, or lesson notes here..."></textarea>
+            </div>
+
+            <!-- Uploaded File Status Card -->
+            <div id="source-card" class="source-card" hidden>
+              <div class="source-card-top">
+                <div class="source-meta">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/></svg>
+                  <span id="sourceFileName" class="source-name">module.pdf</span>
+                </div>
+                <button type="button" id="clear-source-btn" class="icon-btn" title="Remove module" aria-label="Remove module">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
+                </button>
+              </div>
+              <div id="sourceStats" class="source-stats">0 words · Ready to extract</div>
+
+              <!-- Extracted Verbatim Quotes Reviewer (Collapsible) -->
+              <div id="digest-box" class="digest-box" hidden>
+                <div class="digest-head">
+                  <strong>Extracted Module Intentions (Verified Quotes)</strong>
+                  <span id="digest-dropped" class="dropped-note"></span>
+                </div>
+                <div id="digest-groups" class="digest-groups"></div>
+              </div>
+            </div>
+
+            <!-- Optional Teacher Notes / Pre-filled Answers -->
+            <details class="accordion">
+              <summary>Teacher Notes &amp; Custom Inputs (Optional)</summary>
+              <div class="accordion-body">
+                <label class="mini-field">
+                  <span>Instructions / Notes for AI</span>
+                  <textarea id="aiNotes" rows="2" placeholder="Any specific activities, constraints, or language preference (Taglish / English / Filipino)..."></textarea>
+                </label>
+                <label class="mini-field">
+                  <span>Learner Context (Teacher-written only, never AI-invented)</span>
+                  <textarea id="learnerContext" rows="2" placeholder="Observations about learners' strengths, interests, or needs..."></textarea>
+                </label>
+                <label class="mini-field">
+                  <span>Pre-Lesson Activity (Leave blank for AI draft)</span>
+                  <textarea id="preLesson" rows="2" placeholder="Optional teacher-written review/motivation activity..."></textarea>
+                </label>
+                <label class="mini-field">
+                  <span>Formative Assessment (Leave blank for AI draft)</span>
+                  <textarea id="formative" rows="2" placeholder="Optional teacher-written assessment task..."></textarea>
+                </label>
+              </div>
+            </details>
+
+            <div id="error-banner" class="alert alert-error" role="alert" hidden></div>
+          </div>
+
+          <!-- Generate Footer -->
+          <div class="panel-footer">
+            <button type="submit" id="generate-btn" class="btn btn-primary btn-block">
+              <span id="generate-btn-text">Generate ILAW Draft</span>
+            </button>
+          </div>
+        </form>
+      </section>
+
+      <!-- Right Column: ILAW Template Output, Editable Preview, Copy Window, and Exports -->
+      <section class="panel panel-right" aria-label="ILAW template output, editor, copy window, and export">
+        <!-- Output Toolbar -->
+        <div class="output-toolbar no-print">
+          <div class="tablist" role="tablist" aria-label="Output view modes">
+            <button type="button" role="tab" aria-selected="true" class="tab-btn active" data-tab="template">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="3" y1="9" x2="21" y2="9"/><line x1="9" y1="21" x2="9" y2="9"/></svg>
+              ILAW Template
+            </button>
+            <button type="button" role="tab" aria-selected="false" class="tab-btn" data-tab="edit">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
+              Edit Fields
+            </button>
+            <button type="button" role="tab" aria-selected="false" class="tab-btn" data-tab="copy">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+              Copy Window
+            </button>
+          </div>
+
+          <div class="export-actions">
+            <button type="button" id="regen-all-btn" class="btn btn-secondary btn-sm" disabled title="Isang request: ire-regenerate ang lahat ng AI-drafted na bahaging hindi naka-lock">Regenerate AI sections</button>
+            <button type="button" id="ai-review-btn" class="btn btn-secondary btn-sm" disabled>AI Review</button>
+            <button type="button" id="quick-copy-btn" class="btn btn-secondary btn-sm" disabled>Copy</button>
+            <button type="button" id="export-docx-btn" class="btn btn-primary btn-sm" disabled>Export DOCX</button>
+            <button type="button" id="print-pdf-btn" class="btn btn-dark btn-sm" disabled>Print / PDF</button>
           </div>
         </div>
-        <div class="logo-cell" data-side="right">
-          <span>Kanang logo</span>
-          <div class="logo-row">
-            <div class="logo-thumb"><img alt="Kanang logo" hidden><small>Walang logo</small></div>
-            <label class="btn soft file-btn">Pumili ng larawan<input type="file" class="sr-only" accept="image/png,image/jpeg,image/webp"></label>
-            <button type="button" class="btn ghost logo-remove" hidden>Alisin</button>
+
+        <!-- Document Title Bar -->
+        <div class="doc-title-bar no-print">
+          <div class="doc-title-input-wrap">
+            <span class="doc-title-label">Template Output:</span>
+            <input type="text" id="docTitleDisplay" placeholder="School ILAW Lesson Plan Template" readonly aria-label="Lesson title (edit it in the template header)" />
+          </div>
+          <span id="busy-note" class="busy-note" role="status" hidden></span>
+          <span id="status-indicator" class="status-pill" hidden></span>
+        </div>
+        <div id="restore-note" class="restore-note no-print" hidden></div>
+
+        <!-- Output Workspace Body -->
+        <div class="output-body">
+          <!-- Empty State -->
+          <div id="empty-state" class="empty-state">
+            <div class="empty-icon">
+              <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/><line x1="10" y1="9" x2="8" y2="9"/></svg>
+            </div>
+            <h2>Your ILAW Lesson Draft appears here</h2>
+            <p>
+              Enter a topic on the left and click <strong>Generate ILAW Draft</strong> for quick generation, or upload a module (.pdf, .docx, .pptx, .txt) to extract verified competencies and ground the template.
+            </p>
+            <button type="button" id="load-blank-template-btn" class="text-link bold">
+              Or open an empty ILAW template to fill manually
+            </button>
+          </div>
+
+          <!-- View 1 & 2: Rendered School ILAW Template (View or Inline Edit) -->
+          <div id="template-view" class="template-view" hidden>
+            <div id="compliance-bar" class="no-print"></div>
+            <div id="review-bar" class="no-print"></div>
+            <div id="ilaw-sheet" class="ilaw-sheet"></div>
+          </div>
+
+          <!-- View 3: Dedicated Copy Window -->
+          <div id="copy-view" class="copy-view" hidden>
+            <div class="copy-controls">
+              <div class="segmented" role="group" aria-label="Copy format">
+                <button type="button" class="seg-btn active" data-copyfmt="plain">Plain Text (ILAW)</button>
+                <button type="button" class="seg-btn" data-copyfmt="json">Structured JSON</button>
+              </div>
+              <div class="copy-btns">
+                <button type="button" id="select-all-btn" class="btn btn-secondary btn-sm">Select All</button>
+                <button type="button" id="copy-window-btn" class="btn btn-primary btn-sm">Copy All Text</button>
+              </div>
+            </div>
+            <textarea id="copy-textarea" readonly aria-label="Copy window text"></textarea>
           </div>
         </div>
-        <p class="hint cell full" id="logo-hint">PNG, JPG o WebP. Awtomatikong liliitan ang larawan para mabilis at magaan ang file.</p>
-        <p id="logo-err" class="error cell full" role="alert" hidden></p>
-        <label class="cell full"><span>School Name</span><input type="text" id="schoolName" autocomplete="organization" placeholder="hal. Castillejos National High School"></label>
-        <label class="cell"><span>Division</span><input type="text" id="division" placeholder="hal. Schools Division of Zambales"></label>
-        <label class="cell"><span>Region</span><input type="text" id="region" placeholder="hal. Region III – Central Luzon"></label>
-      </div>
 
-      <h3 class="sub-head">Detalye ng aralin</h3>
-      <div class="grid">
-        <label class="cell full"><span>Lesson Title</span><input type="text" id="lessonTitle" placeholder="Kung blangko, kukunin sa module"></label>
-        <label class="cell"><span>Learning Area/s *</span><input type="text" id="learningArea"></label>
-        <label class="cell"><span>Name of Teacher/s *</span><input type="text" id="teacherName" autocomplete="name"></label>
-        <label class="cell"><span>Grade Level and Section *</span><input type="text" id="gradeSection"></label>
-        <label class="cell"><span>No. of Sessions *</span><input type="text" id="noOfSessions" inputmode="numeric" placeholder="hal. 4"></label>
-        <label class="cell full"><span>Teaching Dates</span><input type="text" id="teachingDates" placeholder="hal. Nobyembre 3–7, 2026"></label>
-      </div>
-    </section>
-
-    <!-- 2. MODULE -->
-    <section class="card" id="card-module" aria-labelledby="h-module">
-      <div class="card-head"><span class="badge">2</span><h2 id="h-module">Module</h2></div>
-      <form id="form1" novalidate>
-        <div class="grid">
-          <label class="cell"><span>Format</span>
-            <select id="mode"><option value="weekly">Weekly (isang bloke para sa buong linggo)</option><option value="daily">Daily (Day 1 hanggang Day 5)</option></select>
-          </label>
-          <label class="cell"><span>Module / Instructional Material * (PDF, DOCX, PPTX, TXT, hanggang 20MB)</span>
-            <input type="file" id="moduleFile" accept=".pdf,.docx,.pptx,.txt,.md">
-          </label>
-        </div>
-        <p id="err1" class="error" role="alert" hidden></p>
-        <div class="row-actions"><button id="read-btn" type="submit" class="btn primary">Basahin ang module</button></div>
-      </form>
-    </section>
-
-    <!-- 3. CONFIRM -->
-    <section class="card" id="card-confirm" aria-labelledby="h-confirm" hidden>
-      <div class="card-head"><span class="badge">3</span><h2 id="h-confirm">Kumpirmahin ang mula sa module</h2></div>
-      <p class="hint">Eksaktong sipi ito mula sa module mo. Hindi ito isinulat ng AI. Pumili lang ng gagamitin. Sa Daily, lagyan ng tsek ang araw kung saan ito gagamitin.</p>
-      <p id="dropped" class="hint"></p>
-      <div id="candidates"></div>
-      <label class="check"><input type="checkbox" id="confirmBox"> Binasa ko ang mga napili at kinukumpirma kong tama ang mga ito.</label>
-      <p id="err2" class="error" role="alert" hidden></p>
-      <div class="row-actions"><button id="to-answers-btn" type="button" class="btn primary">Ituloy</button></div>
-    </section>
-
-    <!-- 4. ANSWERS -->
-    <section class="card" id="card-answers" aria-labelledby="h-answers" hidden>
-      <div class="card-head"><span class="badge">4</span><h2 id="h-answers">Mga sagot mo</h2></div>
-      <p class="hint">Ikaw ang sumulat ng nilalaman. Aayusin lang ng AI ang pagkakasunod, linaw, at balarila. Ang iniwang blangko ay mananatiling blangko.</p>
-      <form id="form3" novalidate>
-        <div class="grid">
-          <label class="cell full"><span>Pre-Lesson: paano mo ihahanda ang mga mag-aaral?</span><textarea id="preLesson" rows="3"></textarea></label>
-          <div class="cell full">
-            <span>Flow: mga gawain bawat sesyon</span>
-            <div id="flow-list"></div>
-            <button id="add-session-btn" type="button" class="btn soft">+ Magdagdag ng sesyon</button>
+        <!-- Footer Metadata -->
+        <div class="output-footer no-print">
+          <div class="word-stats">
+            <span id="word-count">0 words</span>
+            <span aria-hidden="true">·</span>
+            <span id="char-count">0 characters</span>
+            <span aria-hidden="true">·</span>
+            <span id="grounding-mode">Ready</span>
           </div>
-          <label class="cell full"><span>Learning Resources</span><textarea id="learningResources" rows="2" placeholder="Isama ang alternatibo kung sakaling magkaproblema"></textarea></label>
-          <label class="cell full"><span>Opportunities for integration</span><textarea id="integration" rows="2"></textarea></label>
-          <div class="cell full"><button id="na-btn" type="button" class="btn soft">Isulat ang N/A</button></div>
-          <label class="cell full"><span>Formative Assessment: gawain o tanong, paano hihingi ng tulong, at mga akomodasyon</span><textarea id="formative" rows="3"></textarea></label>
-          <label class="cell full"><span>Extended learning opportunities</span><textarea id="extendedLearning" rows="2"></textarea></label>
-          <label class="cell full"><span>Learner Context: obserbasyon mo sa mga mag-aaral (lakas, interes, hadlang)</span><textarea id="learnerContext" rows="3"></textarea></label>
-          <label class="cell full"><span>Reflections (opsyonal, isulat pagkatapos ng aralin)</span><textarea id="reflections" rows="2"></textarea></label>
-          <label class="cell full"><span>References (galing sa module; maaari mong baguhin)</span><textarea id="references" rows="2"></textarea></label>
+          <span class="footer-note">Bear-Light × BlueDraft · Teacher review required before official use</span>
         </div>
-        <p id="err3" class="error" role="alert" hidden></p>
-        <div class="row-actions"><button id="draft-btn" type="submit" class="btn primary">Ayusin at suriin ang draft</button></div>
-      </form>
-    </section>
-
-    <p class="foot">Draft lang ito: kailangan ng review ng guro bago gamitin.</p>
+      </section>
+    </div>
   </main>
 
-  <div class="actionbar">
-    <div class="actionbar-inner">
-      <button type="button" id="clear-btn" class="btn ghost">Magsimulang muli</button>
-      <button type="button" id="open-draft-btn" class="btn primary" disabled>Buksan ang draft</button>
-    </div>
-  </div>
-
-  <!-- DRAFT OVERLAY -->
-  <div class="overlay" id="overlay" role="dialog" aria-modal="true" aria-labelledby="overlay-title" hidden>
-    <div class="overlay-bar">
-      <h2 id="overlay-title">Draft ng ILAW</h2>
-      <div class="overlay-actions">
-        <button type="button" id="edit-btn" class="btn soft">Edit</button>
-        <button type="button" id="copy-btn" class="btn soft">Copy text</button>
-        <button type="button" id="review-btn" class="btn soft">AI review</button>
-        <button type="button" id="export-docx-btn" class="btn primary">Export DOCX</button>
-        <button type="button" id="print-btn" class="btn soft">Print / PDF</button>
-        <button type="button" id="close-btn" class="btn ghost">Isara ✕</button>
-      </div>
-    </div>
-    <p id="err4" class="status error" role="alert" hidden></p>
-    <div class="overlay-scroll">
-      <div id="preview-notes"></div>
-      <article class="paper" id="print-doc"></article>
-    </div>
-  </div>
-
-  <script type="module" src="js/main.js"></script>
+  <div id="toast" class="toast no-print" role="status" aria-live="polite" hidden></div>
+  <script type="module" src="js/main.js?v=20261212a"></script>
 </body>
 </html>
