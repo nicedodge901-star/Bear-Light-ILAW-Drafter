@@ -1,72 +1,35 @@
 """Bear-Light backend. Run: uvicorn main:app --reload --port 8000  (from backend/)
 Serves the API and the static frontend, so http://localhost:8000 is the whole app."""
-import base64, json, logging, os, re, time
-from collections import deque
+import json, logging, os, re, time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, Request, UploadFile
+from fastapi import FastAPI, File, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from openai import OpenAI
 from pydantic import BaseModel, Field
 
-from compliance import check_dll
-from review import REVIEW_PROMPT, flatten, normalize as normalize_review
-from prompts import SYSTEM_PROMPT
 import pipeline
 
 load_dotenv(Path(__file__).resolve().parent / ".env")  # always backend/.env, whatever folder uvicorn starts from
 log = logging.getLogger("bear-light"); logging.basicConfig(level=logging.INFO)
-DEBUG = os.getenv("DEBUG_ENDPOINTS") == "1"  # dev only. Must be OFF in production (also exposes /docs and raw provider errors)
-app = FastAPI(docs_url="/docs" if DEBUG else None, redoc_url=None, openapi_url="/openapi.json" if DEBUG else None)
-ORIGINS = [o.strip() for o in os.getenv("ALLOWED_ORIGINS", "http://localhost:8000,http://127.0.0.1:8000,http://localhost:5500,http://127.0.0.1:5500").split(",") if o.strip()]
-app.add_middleware(CORSMiddleware, allow_origins=ORIGINS, allow_methods=["*"], allow_headers=["*"])  # production serves the page and API from ONE origin, so this only matters for local dev on :5500
-
-# ---------- abuse guard: size cap, rate limit on the endpoints that spend AI quota, security headers ----------
-MAX_BODY_BYTES = 30 * 1024 * 1024  # module uploads are capped at 20MB; the rest is JSON
-AI_PATHS = {"/api/extract-intentions", "/api/draft", "/api/review-draft", "/api/generate-dll", "/api/review-dll"}  # these burn free-tier quota
-RATE_PER_IP = int(os.getenv("RATE_LIMIT_PER_MIN", "10"))           # per client IP, per minute. A whole school can share ONE public IP: raise it if teachers get blocked
-RATE_GLOBAL = int(os.getenv("RATE_LIMIT_GLOBAL_PER_MIN", "60"))     # whole site, per minute. Can't be dodged by faking headers, so your keys stay safe
-_ip_hits: dict[str, deque] = {}
-_all_hits: deque = deque()
-
-
-def client_ip(request: Request) -> str:
-    fwd = request.headers.get("x-forwarded-for", "")  # behind Render's proxy the real client is first. A courtesy limit, not a security boundary
-    return (fwd.split(",")[0].strip() if fwd else (request.client.host if request.client else "?")) or "?"
-
-
-def over_limit(ip: str, now: float) -> bool:
-    while _all_hits and _all_hits[0] <= now - 60: _all_hits.popleft()
-    hits = _ip_hits.setdefault(ip, deque())
-    while hits and hits[0] <= now - 60: hits.popleft()
-    if len(_ip_hits) > 5000:  # forget idle IPs so memory stays small
-        for k in [k for k, v in _ip_hits.items() if not v or v[-1] <= now - 60]: _ip_hits.pop(k, None)
-        _ip_hits.setdefault(ip, hits)
-    if len(hits) >= RATE_PER_IP or len(_all_hits) >= RATE_GLOBAL: return True
-    hits.append(now); _all_hits.append(now)
-    return False
+app = FastAPI()
 
 
 @app.middleware("http")
-async def guard(request: Request, call_next):
-    if request.method == "POST" and request.url.path.startswith("/api/"):
-        cl = request.headers.get("content-length", "")
-        if cl.isdigit() and int(cl) > MAX_BODY_BYTES:
-            return JSONResponse({"error": "Masyadong malaki ang ipinadala."}, status_code=413)
-        if request.url.path in AI_PATHS and over_limit(client_ip(request), time.time()):
-            return JSONResponse({"error": "Masyadong maraming request. Maghintay ng isang minuto at subukan muli."}, status_code=429, headers={"Retry-After": "60"})
+async def no_cache_for_the_frontend(request, call_next):
+    """Browsers keep old CSS/JS for days (heuristic caching), which shows a broken mix of old and new files after an update. no-cache = always re-check."""
     resp = await call_next(request)
-    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
-    resp.headers.setdefault("X-Frame-Options", "DENY")
-    resp.headers.setdefault("Referrer-Policy", "same-origin")
+    if not request.url.path.startswith("/api"): resp.headers["Cache-Control"] = "no-cache"
     return resp
 
+ORIGINS = [o.strip() for o in os.getenv("ALLOWED_ORIGINS", "http://localhost:8000,http://127.0.0.1:8000,http://localhost:5500,http://127.0.0.1:5500").split(",") if o.strip()]
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 # ---------- providers ----------
 OPENAI_COMPAT = {  # name: (base_url, key env, model env, default model). Defaults are overridden by backend/.env
@@ -108,16 +71,18 @@ def parse_json(text: str) -> dict:
 
 
 def call_provider(name: str, system: str, user: str, model: str | None = None, json_mode: bool = True,
-                  max_tokens: int | None = None, temperature: float | None = None) -> tuple[dict, int]:
-    """Returns (parsed_json, total_tokens). Raises on failure."""
+                  max_tokens: int | None = None, temperature: float | None = None, schema: dict | None = None) -> tuple[dict, int]:
+    """Returns (parsed_json, total_tokens). Raises on failure. `schema` (JSON Schema) is enforced by Gemini; other providers get plain JSON mode."""
     key = key_for(name)
     if not key: raise RuntimeError(f"{name}: API key is missing")
     if name == "gemini":
         from google import genai
         from google.genai import types
         client = genai.Client(api_key=key, http_options=types.HttpOptions(timeout=TIMEOUT_SECONDS * 1000))  # timeout is in ms
-        r = client.models.generate_content(model=model_for(name), contents=user,
-                                           config={"system_instruction": system, "response_mime_type": "application/json"})
+        cfg = {"system_instruction": system, "response_mime_type": "application/json", "max_output_tokens": max_tokens or MAX_OUTPUT_TOKENS}
+        if schema: cfg["response_json_schema"] = schema  # the model is forced to return this shape: no reliance on parse_json rescue
+        if temperature is not None: cfg["temperature"] = temperature
+        r = client.models.generate_content(model=model or model_for(name), contents=user, config=cfg)
         return parse_json(r.text), (getattr(r.usage_metadata, "total_token_count", 0) or 0)
     base = OPENAI_COMPAT[name][0].replace("{ACCOUNT}", os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip())
     if "{ACCOUNT}" in OPENAI_COMPAT[name][0] and "//accounts//" in base.replace("/client/v4/", "//"): raise RuntimeError("CLOUDFLARE_ACCOUNT_ID is missing")
@@ -144,28 +109,6 @@ def cooldown_for(err: Exception) -> int:
     if is_rate_limit(err): return RATE_LIMIT_COOLDOWN
     return DEAD_COOLDOWN if status_of(err) in (401, 403, 404) else 0
 
-
-def provider_order(provider: str, task: str) -> list[str]:
-    seq = [p for p in ((TIER2 + TIER1) if task == "partial_edit" else (TIER1 + TIER2)) if key_for(p)]
-    if provider != "auto" and provider in seq: seq = [provider] + [p for p in seq if p != provider]
-    now = time.time()  # providers on cooldown go last instead of being hammered
-    ready = [p for p in seq if cooldown_until.get(p, 0) <= now]
-    out = ready + [p for p in seq if p not in ready]
-    return [p for p in out if p != "failsafe"] + [p for p in out if p == "failsafe"]  # the paid failsafe is ALWAYS last
-
-RETRY_STATUSES = (500, 502, 503, 504)
-
-
-def call_provider_retry(name, system, user, **kw):
-    """One short retry for temporary server errors (like Gemini's 'high demand' 503). Rate limits (429) and bad keys are NOT retried."""
-    try:
-        return call_provider(name, system, user, **kw)
-    except Exception as e:
-        if status_of(e) in RETRY_STATUSES or "unavailable" in str(e).lower():
-            log.info("provider=%s temporary error, retrying once in 2s", name)
-            time.sleep(2)
-            return call_provider(name, system, user, **kw)
-        raise
 
 # ---------- provider health tracking + flags ----------
 STATS = {p: dict(calls=0, ok=0, fail=0, consecutive_failures=0, tokens=0, last_ok=None, last_error=None, last_error_at=None,
@@ -222,7 +165,7 @@ def flags_for(p: str) -> list[str]:
 
 
 def debug_on() -> bool:
-    return DEBUG
+    return os.getenv("DEBUG_ENDPOINTS") == "1"
 
 
 @app.get("/api/health")
@@ -232,7 +175,7 @@ def health():
     if not debug_on():
         for v in out.values(): v.pop("last_error")
     live = [v for v in out.values() if v["status"] != "unconfigured"]
-    return {"ok": True, "all_active": bool(live) and all(v["status"] == "healthy" for v in live), "providers": out}
+    return {"ok": True, "active": active_provider(), "all_active": bool(live) and all(v["status"] == "healthy" for v in live), "providers": out}
 
 
 @app.get("/api/debug/probe-all")
@@ -258,145 +201,57 @@ def probe_all():
 
 @app.get("/api/debug/provider/{name}")
 def debug_provider(name: str):
-    """Full DLL generation on ONE provider, no fallback. Shows truncation (missing_sections) and the real error. Needs DEBUG_ENDPOINTS=1."""
+    """One tiny JSON call on ONE provider, no fallback. Shows the real error. Needs DEBUG_ENDPOINTS=1."""
     if not debug_on(): return JSONResponse({"error": "disabled"}, status_code=404)
     if name not in TIER1 + TIER2: return JSONResponse({"error": "unknown provider"}, status_code=404)
-    req = GenerateRequest(gradeLevel="Grade 4 (MATATAG)", subjectArea="Science / Agham", quarter="Term 1", weekNumber="Week 1", topic="Physical and chemical changes in matter")
     t0, base = time.time(), {"provider": name, "model": model_for(name)}
     try:
-        parsed, tokens = call_provider(name, SYSTEM_PROMPT, build_user_prompt(req))
+        parsed, tokens = call_provider(name, "Reply with JSON only.", 'Return exactly {"ok": true}')
         record(name, True, (time.time() - t0) * 1000, tokens)
-        return {**base, "ok": True, "latency_ms": int((time.time() - t0) * 1000), "tokens": tokens, "sections_returned": sorted(parsed.keys()), "missing_sections": [k for k in SECTIONS if k not in parsed]}
+        return {**base, "ok": True, "latency_ms": int((time.time() - t0) * 1000), "tokens": tokens, "reply": parsed}
     except Exception as e:
         record(name, False, (time.time() - t0) * 1000, err=e)
         return {**base, "ok": False, "latency_ms": int((time.time() - t0) * 1000), "error_type": type(e).__name__, "http_status": status_of(e), "error": redact(str(e))[:600]}
 
 
-# ---------- generate ----------
-def S(n: int = 300):
-    return Field("", max_length=n)
-
-
-class GenerateRequest(BaseModel):
-    gradeLevel: str = S(); subjectArea: str = S(); quarter: str = S(50); weekNumber: str = S(50); topic: str = S(3000)
-    provider: str = S(30); taskType: str = S(30)
-    schoolName: str = S(); teacherName: str = S(); region: str = S(); division: str = S(); teachingDates: str = S(); noOfSessions: str = S(100)
-    references: str = S(3000); declarationOfAiUse: str = S(3000)
-    leftLogoUrl: str = S(7_500_000); rightLogoUrl: str = S(7_500_000)  # base64 data URLs (5 MB images)
-    attachedFile: dict | None = None
-
-
-SECTIONS = {  # section -> keys that must exist (strings); missing ones are filled with ""
-    "objectives": ["contentStandard", "performanceStandard"], "content": ["topic", "subtopic", "integrationValues", "hotsSkills"],
-    "resources": ["teacherGuidePages", "learnerMaterialPages", "textbookPages", "additionalMaterials"],
-    "procedures": [f"{c}_{n}" for c, n in zip("abcdefghi", ["review", "purpose", "examples", "discussion", "mastery", "application", "generalization", "evaluation", "remediation"])],
-    "remarks": ["notes"], "reflection": ["learners80Percent", "learnersNeedingRemediation", "remediationEffective", "learnersContinuingRemediation", "effectiveTeachingStrategies", "difficultiesEncountered", "innovationsUsed"],
-}
-HEADER_FIELDS = ["schoolName", "teacherName", "gradeLevel", "quarter", "weekNumber", "division", "region", "teachingDates", "noOfSessions", "references", "declarationOfAiUse"]
-
-
-def build_dll(req: GenerateRequest, parsed: dict, provider: str, fallback: bool) -> dict:
-    # Header comes ONLY from what the teacher typed. Model-written header values are ignored, so a blank
-    # Teacher/School field stays blank instead of showing an invented name.
-    header = {k: getattr(req, k) for k in HEADER_FIELDS}
-    header.update(learningArea=req.subjectArea, leftLogoUrl=req.leftLogoUrl, rightLogoUrl=req.rightLogoUrl)
-    topic = req.topic.strip()
-    dll = {"id": f"dll-{int(time.time() * 1000)}", "title": f"{req.gradeLevel} {req.subjectArea} - {topic[:35]}{'...' if len(topic) > 35 else ''}",
-           "dateCreated": date.today().isoformat(), "providerUsed": provider, "tierUsed": "tier1" if provider in TIER1 else "tier2",
-           "fallbackOccurred": fallback, "header": header}
-    for sec, keys in SECTIONS.items():
-        got = parsed.get(sec) if isinstance(parsed.get(sec), dict) else {}
-        dll[sec] = {k: str(got.get(k, "") or "") for k in keys}
-    obj = parsed.get("objectives") if isinstance(parsed.get("objectives"), dict) else {}
-    comps = obj.get("learningCompetencies") or []
-    dll["objectives"]["learningCompetencies"] = [str(c) for c in comps] if isinstance(comps, list) else [str(comps)]
-    if not dll["content"]["topic"]: dll["content"]["topic"] = topic
-    if req.attachedFile: dll["resources"]["attachedFileName"] = str(req.attachedFile.get("name", ""))[:200]
-    dll["compliance"] = check_dll(dll)
-    log.info("compliance status=%s fail=%d warn=%d provider=%s", dll["compliance"]["status"], dll["compliance"]["fail"], dll["compliance"]["warn"], provider)
-    return dll
-
-
-def build_user_prompt(req: GenerateRequest) -> str:
-    lines = [f"- Grade Level: {req.gradeLevel}", f"- Subject / Learning Area: {req.subjectArea}", f"- Term: {req.quarter}",
-             f"- Week Number: {req.weekNumber}", f"- Topic / Competency Prompt: {req.topic}"]
-    if req.schoolName: lines.append(f"- School Name: {req.schoolName}")
-    if req.teacherName: lines.append(f"- Teacher Name: {req.teacherName}")
-    user = "Create a DepEd MATATAG Daily Lesson Log (DLL) for:\n" + "\n".join(lines)
-    user += "\n\nDo not invent school names, teacher names, dates, or competency codes. Use an empty string for any header field you were not given."
-    if req.attachedFile:
-        f = req.attachedFile
-        user += f"\n\nATTACHED REFERENCE DOCUMENT (Uploaded by Teacher):\nFilename: {str(f.get('name', ''))[:200]}"
-        if f.get("textContent"): user += f"\nExtracted File Snippet:\n\"\"\"{str(f['textContent'])[:8000]}\"\"\""
-        user += "\nPlease integrate relevant concepts, activity ideas, and references from this file into the procedures and resources."
-    return user
-
-
-@app.post("/api/generate-dll")
-def generate(req: GenerateRequest):
-    if not req.topic.strip():
-        return JSONResponse({"error": "Pakilagay ang paksa o competency."}, status_code=400)
-    order = provider_order(req.provider, req.taskType)
-    if not order:
-        log.error("No provider has an API key. Check backend/.env (open /api/health to see what loaded).")
-        return JSONResponse({"error": "Walang naka-set na AI provider. Ilagay ang API key sa backend/.env at i-restart ang server."}, status_code=503)
-    user, tried = build_user_prompt(req), []
-    for i, p in enumerate(order):
-        t0 = time.time()
-        try:
-            parsed, tokens = call_provider(p, SYSTEM_PROMPT, user)
-            log.info("provider=%s model=%s ok latency_ms=%d tokens=%d fallback=%s", p, model_for(p), (time.time() - t0) * 1000, tokens, i > 0)
-            record(p, True, (time.time() - t0) * 1000, tokens, fallback=i > 0)
-            return build_dll(req, parsed, p, i > 0)
-        except Exception as e:
-            cd = cooldown_for(e)
-            if cd: cooldown_until[p] = time.time() + cd
-            record(p, False, (time.time() - t0) * 1000, err=e, fallback=i > 0)
-            tried.append({"provider": p, "reason": "rate_limited" if is_rate_limit(e) else "error"})
-            log.warning("provider=%s model=%s FAILED latency_ms=%d rate_limited=%s cooldown_s=%d err=%s", p, model_for(p), (time.time() - t0) * 1000, is_rate_limit(e), cd, str(e)[:200])
-    return JSONResponse({"error": "Hindi maiproseso ang DLL ngayon dahil lahat ng AI provider ay hindi available o naabot ang limitasyon. Subukan muli mamaya.", "tried": tried}, status_code=503)
-
-
-@app.post("/api/review-dll")
-def review_dll(dll: dict):
-    """AI review (advisory). Reviewer = REVIEW_MODEL on OpenRouter (default: NVIDIA Nemotron free). Quotes are verified against the DLL."""
-    if not key_for("openrouter"): return JSONResponse({"error": "Walang OPENROUTER_API_KEY sa backend/.env."}, status_code=503)
-    model, t0 = os.getenv("REVIEW_MODEL", "nvidia/nemotron-3.5-super-vl:free").strip(), time.time()
-    try:
-        parsed, tokens = call_provider("openrouter", REVIEW_PROMPT, "DLL to review:\n\n" + flatten(dll), model=model, json_mode=False, max_tokens=12000, temperature=0.2)
-    except Exception as e:
-        log.warning("review model=%s FAILED latency_ms=%d err=%s", model, (time.time() - t0) * 1000, redact(str(e))[:200])
-        msg = "Naabot ang limitasyon ng review model. Subukan muli mamaya." if is_rate_limit(e) else "Hindi gumana ang AI review ngayon."
-        return JSONResponse({"error": msg}, status_code=502)
-    out = normalize_review(parsed, dll); out.update(model=model, tokens=tokens, latency_ms=int((time.time() - t0) * 1000))
-    log.info("review model=%s ok latency_ms=%d tokens=%d verdict=%s flags=%d", model, out["latency_ms"], tokens, out["verdict"], len(out["flags"]))
-    return out
-
-
-@app.post("/api/check-compliance")
-def check_compliance(dll: dict):
-    """Re-run the structure check (the UI calls this after the teacher edits the DLL)."""
-    return check_dll(dll)
-
 # ---------- ILAW drafting pipeline (see pipeline.py) ----------
-def call_task(task: str, system: str, user: str) -> dict:
-    """task: 'logic' (Gemini first), 'grammar' (Mistral first), 'review' (OpenRouter REVIEW_MODEL). Falls back down the provider chain."""
-    if task == "review":
-        return call_provider("openrouter", system, user, model=os.getenv("REVIEW_MODEL", "nvidia/nemotron-3.5-super-vl:free").strip(),
-                             json_mode=False, max_tokens=12000, temperature=0.2)[0]
-    last = None
-    for i, p in enumerate(provider_order("mistral" if task == "grammar" else "auto", "")):
-        t0 = time.time()
-        try:
-            parsed, tokens = call_provider_retry(p, system, user)
-            record(p, True, (time.time() - t0) * 1000, tokens, fallback=i > 0)
-            return parsed
-        except Exception as e:
-            cd = cooldown_for(e)
-            if cd: cooldown_until[p] = time.time() + cd
-            record(p, False, (time.time() - t0) * 1000, err=e, fallback=i > 0)
-            log.warning("task=%s provider=%s FAILED err=%s", task, p, redact(str(e))[:200]); last = e
-    raise RuntimeError("all providers failed") from last
+def active_provider() -> str | None:
+    """The ONE provider used for every AI call. ACTIVE_PROVIDER in backend/.env picks it; otherwise the first provider that has a key.
+    There is no silent fallback: if it fails, the request fails and the teacher's inputs stay on screen."""
+    configured = [p for p in TIER1 + TIER2 if key_for(p)]
+    want = os.getenv("ACTIVE_PROVIDER", "").strip().lower()
+    return want if want in configured else (configured[0] if configured else None)
+
+
+class RateLimited(RuntimeError):
+    """Raised BEFORE any request is made while the single model is cooling down after a 429 (so no quota is wasted)."""
+
+
+def cooldown_left(p: str | None = None) -> int:
+    p = p or active_provider() or ""
+    return max(0, int(cooldown_until.get(p, 0) - time.time()))
+
+
+def call_task(task: str, system: str, user: str, schema: dict | None = None) -> dict:
+    """task: 'extract' | 'generate' | 'regenerate' | 'review' | legacy 'logic' / 'grammar'. All use the same single model."""
+    p = active_provider()
+    if not p: raise RuntimeError("no AI provider has an API key (backend/.env)")
+    if cooldown_left(p) and STATS[p]["last_error_kind"] == "rate_limited": raise RateLimited("429 rate limit: cooling down, no request was sent")
+    t0 = time.time()
+    try:
+        parsed, tokens = call_provider(p, system, user, schema=schema, temperature=0.2 if task == "review" else None)
+        record(p, True, (time.time() - t0) * 1000, tokens)
+        return parsed
+    except Exception as e:
+        cd = cooldown_for(e)
+        if cd: cooldown_until[p] = time.time() + cd
+        record(p, False, (time.time() - t0) * 1000, err=e)
+        log.warning("task=%s provider=%s FAILED err=%s", task, p, redact(str(e))[:200])
+        raise
+
+
+_configured = [p for p in TIER1 + TIER2 if key_for(p)]
+if len(_configured) > 1: log.warning("More than one AI key is set (%s). Only '%s' is used. Remove the others from backend/.env or set ACTIVE_PROVIDER.", ", ".join(_configured), active_provider())
 
 
 class ExtractReq(BaseModel):
@@ -410,18 +265,43 @@ class DraftReq(BaseModel):
     mode: str = "weekly" 
 
 
+class GenerateDraftReq(BaseModel):
+    header: dict = {}                 # teacher-typed: lessonTitle, learningArea, teacherName, gradeSection, noOfSessions, references
+    mode: str = "weekly"
+    confirmed: dict = {}              # teacher-confirmed competencies/standards/objectives/references (with a module: verbatim quotes; without: typed by the teacher)
+    moduleDigest: dict | None = None  # the result of /api/extract-intentions; None = no-module mode
+    topic: str = Field("", max_length=3000)
+    notes: str = Field("", max_length=5000)
+    answers: dict = {}                # anything the teacher already wrote (preLesson, flow[], learnerContext, ...): kept as-is, never overwritten
+
+
+def ai_error_response(e: Exception, where: str = "pipeline") -> JSONResponse:
+    if isinstance(e, ValueError): return JSONResponse({"error": str(e)}, status_code=400)
+    if isinstance(e, pipeline.DraftFailed): return JSONResponse({"error": str(e)}, status_code=502)
+    log.warning("%s FAILED err=%s", where, redact(str(e))[:200])
+    if is_rate_limit(e):
+        wait = cooldown_left() or RATE_LIMIT_COOLDOWN
+        return JSONResponse({"error": f"Naabot na ang limit ng AI. Subukan muli sa loob ng mga {wait} segundo. Nanatili ang lahat ng input at draft mo.", "retryAfter": wait},
+                            status_code=429, headers={"Retry-After": str(wait)})
+    return JSONResponse({"error": "Hindi gumana ang AI ngayon. Subukan muli mamaya."}, status_code=502)
+
+
 def run_pipeline(fn, *args):
     try: return fn(*args)
-    except ValueError as e: return JSONResponse({"error": str(e)}, status_code=400)
-    except Exception as e:
-        log.warning("pipeline %s FAILED err=%s", fn.__name__, redact(str(e))[:200])
-        return JSONResponse({"error": "Hindi gumana ang AI ngayon. Subukan muli mamaya."}, status_code=502)
+    except Exception as e: return ai_error_response(e, fn.__name__)
 
 
 @app.post("/api/extract-intentions")
 def extract_intentions(req: ExtractReq):
     """Stage 1: pull competencies/objectives/topic/references from the module as VERIFIED verbatim quotes."""
     return run_pipeline(pipeline.extract_intentions, req.moduleText, call_task)
+
+
+@app.post("/api/generate-draft")
+def generate_draft_ep(req: GenerateDraftReq):
+    """ONE request: write every section the teacher did not fill. Returns {draft, notes, check, usage}."""
+    if not active_provider(): return JSONResponse({"error": "Walang naka-set na AI provider. Ilagay ang API key sa backend/.env."}, status_code=503)
+    return run_pipeline(pipeline.generate_draft, req.model_dump(), call_task)
 
 
 @app.post("/api/draft")
@@ -433,6 +313,9 @@ def draft(req: DraftReq):
 @app.post("/api/check-draft")
 def check_draft_ep(body: dict):
     """Re-run the deterministic check after the teacher edits. Body: {"draft": {...}, "confirmed": {...}, "moduleText": ""}"""
+    if not body.get("confirmed"):  # no confirmed items sent: rebuild them from the draft's own locked fields (this is what the UI does after edits)
+        try: return pipeline.recheck(body.get("draft") or {}, body.get("moduleDigest"))
+        except ValueError as e: return JSONResponse({"error": str(e)}, status_code=400)
     try: conf = pipeline.make_conf(body.get("confirmed") or {}, str(body.get("mode") or "weekly"))
     except ValueError as e: return JSONResponse({"error": str(e)}, status_code=400)
     return pipeline.check_draft(body.get("draft") or {}, conf, str(body.get("moduleText") or ""))
@@ -440,8 +323,84 @@ def check_draft_ep(body: dict):
 @app.post("/api/review-draft")
 def review_draft_ep(body: dict):
     """Advisory AI review against the Learning Design Principles. Body: {"draft": {...}}"""
-    if not key_for("openrouter"): return JSONResponse({"error": "Walang OPENROUTER_API_KEY sa backend/.env."}, status_code=503)
+    if not active_provider(): return JSONResponse({"error": "Walang naka-set na AI provider. Ilagay ang API key sa backend/.env."}, status_code=503)
     return run_pipeline(pipeline.review_draft, body.get("draft") or {}, call_task)
+
+
+class QuickGenerateReq(BaseModel):
+    header: dict = {}
+    mode: str = "weekly"
+    topic: str = Field("", max_length=3000)
+    notes: str = Field("", max_length=5000)
+    moduleText: str = Field("", max_length=200_000)
+    confirmed: dict | None = None
+    moduleDigest: dict | None = None
+    answers: dict = {}
+
+
+@app.post("/api/quick-generate")
+def quick_generate_ep(req: QuickGenerateReq):
+    """Unified endpoint: works both WITH an uploaded module (extracts verified quotes if digest not already provided, then drafts into the ILAW template)
+    and WITHOUT an uploaded document (generates directly from topic/header into the ILAW template)."""
+    if not active_provider():
+        return JSONResponse({"error": "Walang naka-set na AI provider. Ilagay ang API key sa backend/.env."}, status_code=503)
+    try:
+        digest = req.moduleDigest
+        mod_text = (req.moduleText or "").strip()
+        if mod_text and not digest:
+            digest = pipeline.extract_intentions(mod_text, call_task)
+
+        confirmed = dict(req.confirmed) if req.confirmed is not None else {}
+        if digest and req.confirmed is None:
+            # nothing confirmed was sent at all: default to the verified module quotes. If the teacher UNCHECKED everything, that is respected (the request is rejected below).
+            one = lambda k: digest.get(k) or []
+            confirmed = {k: ([one(k), [], [], [], []] if req.mode == "daily" else one(k)) for k in ("competencies", "standards", "objectives")}
+            confirmed["references"] = one("references")
+
+        topic_str = (req.topic or "").strip() or str((req.header or {}).get("lessonTitle") or "").strip()
+        if not digest:
+            # No module and the teacher typed no competency/objectives: leave a VISIBLE placeholder (never an invented competency).
+            # The structure check fails on it until the teacher writes the real one from the MATATAG guide.
+            for key, ph in (("competencies", pipeline.NEEDS_INPUT + "Learning Competency mula sa MATATAG curriculum guide.]"), ("objectives", pipeline.NEEDS_INPUT + "Learning Objectives.]")):
+                v = confirmed.get(key)
+                has = any(x for d in v for x in d) if (v and isinstance(v[0], list)) else bool(v)
+                if not has: confirmed[key] = [[ph], [], [], [], []] if req.mode == "daily" else [ph]
+            if req.mode == "daily" and "standards" not in confirmed: confirmed["standards"] = [[], [], [], [], []]
+
+        header = dict(req.header or {})  # header values stay exactly as typed: blanks are reported by the check, never filled with made-up names
+        if not str(header.get("lessonTitle") or "").strip() and topic_str: header["lessonTitle"] = topic_str[:120]
+
+        ctx = {
+            "header": header,
+            "mode": req.mode,
+            "confirmed": confirmed,
+            "moduleDigest": digest,
+            "topic": topic_str,
+            "notes": req.notes,
+            "answers": req.answers or {},
+        }
+        res = pipeline.generate_draft(ctx, call_task)
+        res["digest"] = digest
+        return res
+    except Exception as e:
+        return ai_error_response(e, "quick_generate")
+
+
+class RegenerateReq(BaseModel):
+    draft: dict
+    targets: list[str] = Field(default_factory=list, max_length=20)   # leaf paths, e.g. "experience.preLesson", "experience.flow.1"
+    suggestion: str = Field("", max_length=1500)                      # optional teacher instruction: "make it more hands-on"
+    moduleDigest: dict | None = None
+    topic: str = Field("", max_length=3000)
+    notes: str = Field("", max_length=5000)
+
+
+@app.post("/api/regenerate")
+def regenerate_ep(req: RegenerateReq):
+    """ONE request rewrites every chosen, unlocked section (optionally following the teacher's suggestion). Returns {draft, changed, skipped, check, usage}."""
+    if not active_provider(): return JSONResponse({"error": "Walang naka-set na AI provider. Ilagay ang API key sa backend/.env."}, status_code=503)
+    return run_pipeline(pipeline.regenerate_sections, req.model_dump(), call_task)
+
 
 # ---------- reference-file text extraction ----------
 @app.post("/api/extract-text")
@@ -469,134 +428,120 @@ async def extract_text(file: UploadFile = File(...)):
     return {"name": file.filename, "textContent": text.strip()[:60000]}
 
 
-# ---------- DOCX export (ILAW draft: letterhead + HEADER, Intentions, Learning Experience, Assessment, Ways Forward) ----------
-LOGO_RE = re.compile(r"^data:image/(?:png|jpeg);base64,([A-Za-z0-9+/=]+)$")
-
-
-def logo_bytes(url) -> bytes | None:
-    """Logos arrive from the browser as small PNG/JPEG data URLs. Anything else is silently skipped, never an error."""
-    m = LOGO_RE.match(str(url or "").strip())
-    if not m or len(m.group(1)) > 3_000_000: return None
-    try: return base64.b64decode(m.group(1), validate=True)
-    except Exception: return None
-
-
+# ---------- DOCX export (simplified layout: NOT identical to the original docx-export.ts) ----------
+# ---------- DOCX export (current ILAW draft structure) ----------
 @app.post("/api/export-docx")
 def export_docx(dll: dict):
     from docx import Document
     from docx.shared import Inches, Pt, RGBColor
     from docx.enum.section import WD_ORIENT
     from docx.enum.table import WD_TABLE_ALIGNMENT, WD_CELL_VERTICAL_ALIGNMENT
-    from docx.enum.text import WD_ALIGN_PARAGRAPH
     from docx.oxml import OxmlElement
     from docx.oxml.ns import qn
 
     if not isinstance(dll, dict) or not isinstance(dll.get("header"), dict):
-        return JSONResponse({"error": "Walang valid na ILAW draft na ie-export."}, status_code=400)
+        return JSONResponse(
+            {"error": "Walang valid na ILAW draft na ie-export."},
+            status_code=400
+        )
 
     doc = Document()
+
     section = doc.sections[0]
     section.orientation = WD_ORIENT.LANDSCAPE
-    section.page_width, section.page_height = section.page_height, section.page_width
-    section.top_margin = section.bottom_margin = Inches(0.55)
-    section.left_margin = section.right_margin = Inches(0.6)
+    section.page_width, section.page_height = (
+        section.page_height,
+        section.page_width
+    )
+    section.top_margin = Inches(0.55)
+    section.bottom_margin = Inches(0.55)
+    section.left_margin = Inches(0.6)
+    section.right_margin = Inches(0.6)
 
     normal = doc.styles["Normal"]
-    normal.font.name = "Times New Roman"
-    normal.font.size = Pt(12)
+    normal.font.name = "Arial"
+    normal.font.size = Pt(9)
     normal.paragraph_format.space_after = Pt(3)
 
     def value(section_name, field):
         leaf = ((dll.get(section_name) or {}).get(field) or {})
+
         if isinstance(leaf, dict):
             if leaf.get("days") is not None:
-                return "\n".join(f"Day {i + 1}: {str(day or '')}" for i, day in enumerate(leaf.get("days") or []))
+                return "\n".join(
+                    f"Day {i + 1}: {str(day or '')}"
+                    for i, day in enumerate(leaf.get("days") or [])
+                )
+
             return str(leaf.get("text") or "")
+
         return str(leaf or "")
 
     def shade(cell, fill):
+        props = cell._tc.get_or_add_tcPr()
         shd = OxmlElement("w:shd")
         shd.set(qn("w:fill"), fill)
-        cell._tc.get_or_add_tcPr().append(shd)
+        props.append(shd)
 
     def set_cell_text(cell, text, bold=False, color=None):
         cell.text = ""
+
         for i, line in enumerate(str(text or "").split("\n")):
             p = cell.paragraphs[0] if i == 0 else cell.add_paragraph()
             p.paragraph_format.space_after = Pt(2)
+
             run = p.add_run(line)
             run.bold = bold
-            run.font.name = "Times New Roman"
-            run.font.size = Pt(12)
-            if color: run.font.color.rgb = RGBColor(*color)
-        cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.TOP
+            run.font.name = "Arial"
+            run.font.size = Pt(9)
 
-    def letterhead():
-        """Logos left/right, DepEd lines in the middle. Skipped entirely when the teacher gave no logos, school, division or region."""
-        logos = dll.get("logos") if isinstance(dll.get("logos"), dict) else {}
-        left, right = logo_bytes(logos.get("left")), logo_bytes(logos.get("right"))
-        school, division, region = (value("header", k).strip() for k in ("schoolName", "division", "region"))
-        if not (left or right or school or division or region): return
-        table = doc.add_table(rows=1, cols=3)  # default table style has no borders
-        table.alignment = WD_TABLE_ALIGNMENT.CENTER
-        table.autofit = False
-        for i, w in enumerate((Inches(1.3), Inches(5.0), Inches(1.3))):
-            table.columns[i].width = w
-            table.rows[0].cells[i].width = w
-        cells = table.rows[0].cells
-        for cell, data, align in ((cells[0], left, WD_ALIGN_PARAGRAPH.RIGHT), (cells[2], right, WD_ALIGN_PARAGRAPH.LEFT)):
-            cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
-            cell.paragraphs[0].alignment = align
-            if data:
-                try: cell.paragraphs[0].add_run().add_picture(BytesIO(data), height=Inches(0.8))
-                except Exception: log.warning("logo skipped: image could not be read")
-        mid = cells[1]
-        mid.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
-        lines = [("Republic of the Philippines", False, 9), ("Department of Education", True, 10), (region, False, 9), (division, False, 9), (school, True, 11)]
-        first = True
-        for text, bold, size in lines:
-            if not text: continue
-            p = mid.paragraphs[0] if first else mid.add_paragraph()
-            first = False
-            p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            p.paragraph_format.space_after = Pt(0)
-            run = p.add_run(text)
-            run.bold, run.font.name, run.font.size = bold, "Times New Roman", Pt(12)
-            doc.add_paragraph().paragraph_format.space_after = Pt(2)  # keeps Word from merging the letterhead with the next table
+            if color:
+                run.font.color.rgb = RGBColor(*color)
+
+        cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.TOP
 
     def section_table(title, rows):
         table = doc.add_table(rows=0, cols=2)
         table.style = "Table Grid"
         table.alignment = WD_TABLE_ALIGNMENT.CENTER
         table.autofit = False
+
         table.columns[0].width = Inches(2.25)
         table.columns[1].width = Inches(7.55)
+
         for label, content in rows:
             cells = table.add_row().cells
+
             cells[0].width = Inches(2.25)
             cells[1].width = Inches(7.55)
+
             set_cell_text(cells[0], label, bold=True)
             set_cell_text(cells[1], content)
-        if not title:   # no band for this section (used by HEADER)
-            return
+
+            shade(cells[0], "F5EBE0")
+
         band = doc.add_table(rows=1, cols=1)
         band.style = "Table Grid"
-        set_cell_text(band.cell(0, 0), title, bold=True, color=(0, 0, 0))
-        shade(band.cell(0, 0), "D9D9D9")
+
+        set_cell_text(
+            band.cell(0, 0),
+            title,
+            bold=True,
+            color=(255, 255, 255)
+        )
+
+        shade(band.cell(0, 0), "C1622B")
+
         band._tbl.addnext(table._tbl)
 
-    letterhead()
-
-    header_rows = [
+    section_table("HEADER", [
         ("Lesson Title", value("header", "lessonTitle")),
         ("Learning Area/s", value("header", "learningArea")),
         ("Name of Teacher/s", value("header", "teacherName")),
         ("Grade Level and Section", value("header", "gradeSection")),
         ("No. of Sessions", value("header", "noOfSessions")),
-    ]
-    if value("header", "teachingDates").strip(): header_rows.append(("Teaching Dates", value("header", "teachingDates")))
-    header_rows.append(("References", value("header", "references")))
-    section_table(None, header_rows)
+        ("References", value("header", "references")),
+    ])
 
     section_table("Intentions.", [
         ("Learning Competency", value("intentions", "competencies")),
@@ -606,7 +551,10 @@ def export_docx(dll: dict):
     ])
 
     flow = []
-    for i, item in enumerate((dll.get("experience") or {}).get("flow") or []):
+
+    for i, item in enumerate(
+        (dll.get("experience") or {}).get("flow") or []
+    ):
         text = item.get("text", "") if isinstance(item, dict) else str(item)
         flow.append(f"Sesyon {i + 1}: {text}")
 
@@ -616,29 +564,46 @@ def export_docx(dll: dict):
         ("Learning Resources", value("experience", "learningResources")),
         ("Opportunities for integration", value("experience", "integration")),
     ])
-    section_table("Assessment.", [("Formative Assessment", value("assessment", "formative"))])
+
+    section_table("Assessment.", [
+        ("Formative Assessment", value("assessment", "formative"))
+    ])
+
     section_table("Ways Forward", [
-        ("Extended learning opportunities", value("waysForward", "extendedLearning")),
+        ("Extended learning opportunities",
+         value("waysForward", "extendedLearning")),
         ("Reflections", value("waysForward", "reflections")),
     ])
 
     prepared = doc.add_paragraph()
     prepared.paragraph_format.space_before = Pt(10)
-    run = prepared.add_run("Prepared by: " + value("header", "teacherName"))
+
+    run = prepared.add_run(
+        "Prepared by: " + value("header", "teacherName")
+    )
     run.bold = True
-    run.font.name = "Times New Roman"
-    run.font.size = Pt(12)
+    run.font.name = "Arial"
+    run.font.size = Pt(9)
 
     buf = BytesIO()
     doc.save(buf)
-    filename_base = re.sub(r"[^A-Za-z0-9_-]+", "-", value("header", "lessonTitle")).strip("-")[:60] or "Lesson-Plan"
+
+    filename_base = (
+        re.sub(
+            r"[^A-Za-z0-9_-]+",
+            "-",
+            value("header", "lessonTitle")
+        ).strip("-")[:60] or "Lesson-Plan"
+    )
+
     return Response(
         buf.getvalue(),
         media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        headers={"Content-Disposition": f'attachment; filename="Bear-Light-{filename_base}.docx"'},
+        headers={
+            "Content-Disposition":
+            f'attachment; filename="Bear-Light-{filename_base}.docx"'
+        }
     )
-
-
 # ---------- serve frontend (keep LAST) ----------
 FRONTEND = Path(__file__).resolve().parent.parent / "frontend"
 
